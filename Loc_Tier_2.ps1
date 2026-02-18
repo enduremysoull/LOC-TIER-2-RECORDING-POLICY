@@ -171,22 +171,144 @@ Write-Host "Overall Success Rate: $successRate%" -ForegroundColor Cyan
 Write-Host ""
 
 # ===============================
-# STEP 2: BAM Entries
+# STEP 2: BAM Entries (UPDATED: NO SIGNATURE COL + WIDER COLS + LOADING BAR AFTER PARSE)
 # ===============================
 Write-Host "Press Enter to continue to Step 2..." -ForegroundColor Yellow
 [Console]::ReadLine() | Out-Null
 Clear-Host
 Write-Host "[ Step 2 of 6 - BAM Key Entries ]" -ForegroundColor Cyan
-Show-LoadingBar "Step 2"
-Write-Host "NOTE: Scroll all the way down when BAM opens." -ForegroundColor Yellow
+Write-Host "Loading BAM key entries (this can take a moment)..." -ForegroundColor Yellow
+Write-Host "NOTE: Slowly scroll to the very bottom, then close the window." -ForegroundColor Yellow
+Write-Host ""
 
-try {
-    $bamScript = Invoke-WebRequest -Uri "https://raw.githubusercontent.com/2Krxzy/BAM/refs/heads/main/BAM" -UseBasicParsing
-    Invoke-Expression $bamScript.Content
-    Write-Host "SUCCESS: BAM has initiated without errors." -ForegroundColor Green
-} catch {
-    Write-Host "FAILURE: BAM could not be initiated. $_" -ForegroundColor Red
+# --- Admin check (matches requirement of your BAM script) ---
+function Test-Admin {
+    $currentUser = New-Object Security.Principal.WindowsPrincipal $([Security.Principal.WindowsIdentity]::GetCurrent())
+    $currentUser.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
 }
+if (!(Test-Admin)) {
+    Write-Warning "Please Run This Script as Admin."
+    Start-Sleep 3
+    Exit
+}
+
+# Mount HKLM drive if missing (kept consistent)
+if (!(Get-PSDrive -Name HKLM -PSProvider Registry -ErrorAction SilentlyContinue)) {
+    Try { New-PSDrive -Name HKLM -PSProvider Registry -Root HKEY_LOCAL_MACHINE | Out-Null }
+    Catch { Write-Warning "Error Mounting HKEY_Local_Machine" }
+}
+
+# Same BAM roots enumeration as your script
+$bv = ("bam", "bam\State")
+Try {
+    $Users = foreach ($ii in $bv) {
+        Get-ChildItem -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$($ii)\UserSettings\" -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty PSChildName
+    }
+} Catch {
+    Write-Warning "Error Parsing BAM Key. Likely unsupported Windows Version"
+    Exit
+}
+
+# Same rpath list as your script
+$rpath = @(
+    "HKLM:\SYSTEM\CurrentControlSet\Services\bam\",
+    "HKLM:\SYSTEM\CurrentControlSet\Services\bam\state\"
+)
+
+# Same timezone vars as your script
+$UserTime = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation").TimeZoneKeyName
+$UserBias = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation").ActiveTimeBias
+$UserDay  = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation").DaylightBias
+
+# SAME Bam object creation logic as your script
+# (Signature removed for speed + because you asked to remove the column)
+$Bam = foreach ($Sid in $Users) {
+    foreach ($rp in $rpath) {
+        $BamItems = Get-Item -Path "$($rp)UserSettings\$Sid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Property
+
+        Try {
+            $objSID = New-Object System.Security.Principal.SecurityIdentifier($Sid)
+            $User = $objSID.Translate([System.Security.Principal.NTAccount]).Value
+        } Catch {
+            $User = ""
+        }
+
+        foreach ($Item in $BamItems) {
+            $Key = Get-ItemProperty -Path "$($rp)UserSettings\$Sid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty $Item
+            if ($Key.length -eq 24) {
+                $Hex = [System.BitConverter]::ToString($Key[7..0]) -replace "-", ""
+                $TimeLocal = Get-Date ([DateTime]::FromFileTime([Convert]::ToInt64($Hex, 16))) -Format "yyyy-MM-dd HH:mm:ss"
+                $TimeUTC   = Get-Date ([DateTime]::FromFileTimeUtc([Convert]::ToInt64($Hex, 16))) -Format "yyyy-MM-dd HH:mm:ss"
+                $TimeUser  = (Get-Date ([DateTime]::FromFileTimeUtc([Convert]::ToInt64($Hex, 16))).AddMinutes($UserBias) -Format "yyyy-MM-dd HH:mm:ss")
+
+                $f = Split-Path -Leaf $Item
+
+                if ($Item -match '^\\Device\\HarddiskVolume\d+\\(.+)$') {
+                    $relativePath = $matches[1]
+                    $path = Join-Path -Path "C:\" -ChildPath $relativePath
+                } else {
+                    $path = ""
+                }
+
+                [PSCustomObject]@{
+                    'Examiner Time'             = $TimeLocal
+                    'Last Execution Time (UTC)' = $TimeUTC
+                    'Last Execution User Time'  = $TimeUser
+                    Application                 = $f
+                    Path                        = $path
+                    User                        = $User
+                    SID                         = $Sid
+                }
+            }
+        }
+    }
+}
+
+# ✅ Loading bar now runs AFTER BAM is parsed (so it doesn't finish early)
+Show-LoadingBar "Step 2"
+
+# GUI to display $Bam
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = "BAM key entries $($Bam.Count)  - User TimeZone: ($UserTime) -> ActiveBias: ($UserBias) - DayLightTime: ($UserDay)"
+$form.WindowState = 'Maximized'
+$form.StartPosition = "CenterScreen"
+
+$lv = New-Object System.Windows.Forms.ListView
+$lv.View = [System.Windows.Forms.View]::Details
+$lv.FullRowSelect = $true
+$lv.GridLines = $true
+$lv.Dock = 'Fill'
+$lv.MultiSelect = $false
+$lv.Font = New-Object System.Drawing.Font("Segoe UI", 10)
+
+# Expanded columns, Signature removed
+$lv.Columns.Add("Examiner Time", 210) | Out-Null
+$lv.Columns.Add("Last Execution Time (UTC)", 240) | Out-Null
+$lv.Columns.Add("Last Execution User Time", 240) | Out-Null
+$lv.Columns.Add("Application", 300) | Out-Null
+$lv.Columns.Add("Path", 1250) | Out-Null
+$lv.Columns.Add("User", 320) | Out-Null
+$lv.Columns.Add("SID", 420) | Out-Null
+
+foreach ($r in $Bam) {
+    $item = New-Object System.Windows.Forms.ListViewItem($r.'Examiner Time')
+    $item.SubItems.Add($r.'Last Execution Time (UTC)') | Out-Null
+    $item.SubItems.Add($r.'Last Execution User Time')  | Out-Null
+    $item.SubItems.Add($r.Application)                 | Out-Null
+    $item.SubItems.Add($r.Path)                        | Out-Null
+    $item.SubItems.Add($r.User)                        | Out-Null
+    $item.SubItems.Add($r.SID)                         | Out-Null
+    $lv.Items.Add($item)                               | Out-Null
+}
+
+$form.Controls.Add($lv) | Out-Null
+[void]$form.ShowDialog()
+
+Write-Host "SUCCESS: BAM GUI loaded." -ForegroundColor Green
 
 # ===============================
 # STEP 3: Prefetch Viewer GUI
@@ -298,17 +420,15 @@ Clear-Host
 Write-Host "[ Step 5 of 6 - Last Activity Viewer ]" -ForegroundColor Cyan
 Show-LoadingBar "Step 5"
 
-# Yellow note
 Write-Host "Note: Scroll through every process since you started your OBS recording." -ForegroundColor Yellow
-Write-Host ""  # blank line for spacing
+Write-Host ""
 
 $lastActivityDir = "$env:TEMP\LastActivity"
 $lastActivityExe = "$lastActivityDir\LastActivityView.exe"
 
-# Ensure folder exists and download if missing
 if (-not (Test-Path $lastActivityExe)) {
     if (-not (Test-Path $lastActivityDir)) { New-Item -ItemType Directory -Path $lastActivityDir | Out-Null }
-    $lastActivityURL = "https://www.nirsoft.net/utils/lastactivityview.zip"  # working NirSoft URL
+    $lastActivityURL = "https://www.nirsoft.net/utils/lastactivityview.zip"
     $lastActivityZip = "$env:TEMP\LastActivityView.zip"
     Write-Host "Downloading Last Activity Viewer..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri $lastActivityURL -OutFile $lastActivityZip -UseBasicParsing
@@ -316,7 +436,6 @@ if (-not (Test-Path $lastActivityExe)) {
     Write-Host "Download complete." -ForegroundColor Green
 }
 
-# Launch maximized (full screen)
 Start-Process -FilePath $lastActivityExe -WindowStyle Maximized
 
 # ===============================
@@ -329,17 +448,15 @@ Write-Host "[ Step 6 of 6 - USB / Defender Exclusions ]" -ForegroundColor Cyan
 Show-LoadingBar "Step 6"
 
 Write-Host "Note: Keep PowerShell open throughout the entire match. When the match is over you can show this page again then do your end steps, failing to follow this will result in an invalid VOD." -ForegroundColor Yellow
-Write-Host ""  # blank line
+Write-Host ""
 Write-Host "Monitoring USB and Defender exclusions..." -ForegroundColor Cyan
-Write-Host ""  # spacing for cleaner look
+Write-Host ""
 
 $logFile = "$env:ProgramData\security_events.log"
 if (-not (Test-Path $logFile)) { New-Item -Path $logFile -ItemType File -Force | Out-Null }
 
-# USB monitoring
 Register-WmiEvent -Class Win32_VolumeChangeEvent -SourceIdentifier USBChange
 
-# Defender exclusion function
 function Get-Exclusions {
     $prefs = Get-MpPreference
     $list = @()
@@ -349,11 +466,9 @@ function Get-Exclusions {
     return $list
 }
 
-# Initialize previous exclusions as array
 $previousExclusions = @(Get-Exclusions)
 
 while ($true) {
-    # USB events
     $usbEvent = Wait-Event -SourceIdentifier USBChange -Timeout 1
     if ($usbEvent) {
         $eventType   = $usbEvent.SourceEventArgs.NewEvent.EventType
@@ -371,10 +486,8 @@ while ($true) {
         Remove-Event -SourceIdentifier USBChange
     }
 
-    # Defender exclusion check
     $currentExclusions = @(Get-Exclusions)
 
-    # Compare previous vs current
     $added   = $currentExclusions | Where-Object { $_ -notin $previousExclusions }
     $removed = $previousExclusions | Where-Object { $_ -notin $currentExclusions }
 
