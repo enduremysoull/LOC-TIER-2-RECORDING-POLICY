@@ -212,3 +212,178 @@ Write-Section "Registry Scan" $registryOutput
 $successRate = if ($totalChecks -ne 0) { [math]::Round(($passedChecks/$totalChecks)*100) } else { 0 }
 Write-Host "Overall Success Rate: $successRate%" -ForegroundColor Cyan
 Write-Host ""
+
+# ===============================
+# STEP 2: BAM Entries
+# ===============================
+Write-Host "Press Enter to continue to Step 2..." -ForegroundColor Yellow
+[Console]::ReadLine() | Out-Null
+Clear-Host
+Write-Host "[ Step 2 of 6 - BAM Key Entries ]" -ForegroundColor Cyan
+Write-Host "Loading BAM key entries (this can take a moment)..." -ForegroundColor Yellow
+Write-Host "NOTE: Slowly scroll to the very bottom, then close the window." -ForegroundColor Yellow
+Write-Host ""
+
+function Test-Admin {
+    $currentUser = New-Object Security.Principal.WindowsPrincipal $([Security.Principal.WindowsIdentity]::GetCurrent())
+    $currentUser.IsInRole([Security.Principal.WindowsBuiltinRole]::Administrator)
+}
+if (!(Test-Admin)) {
+    Write-Warning "Please Run This Script as Admin."
+    Start-Sleep 3
+    Exit
+}
+
+if (!(Get-PSDrive -Name HKLM -PSProvider Registry -ErrorAction SilentlyContinue)) {
+    New-PSDrive -Name HKLM -PSProvider Registry -Root HKEY_LOCAL_MACHINE | Out-Null
+}
+
+$bv = ("bam","bam\State")
+$Users = foreach ($ii in $bv) {
+    Get-ChildItem "HKLM:\SYSTEM\CurrentControlSet\Services\$ii\UserSettings\" -ErrorAction SilentlyContinue |
+        Select-Object -ExpandProperty PSChildName
+}
+
+$rpath = @(
+    "HKLM:\SYSTEM\CurrentControlSet\Services\bam\",
+    "HKLM:\SYSTEM\CurrentControlSet\Services\bam\state\"
+)
+
+$tz = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation"
+$UserBias = $tz.ActiveTimeBias
+
+$Bam = foreach ($Sid in $Users) {
+    foreach ($rp in $rpath) {
+        $props = (Get-Item "$rp\UserSettings\$Sid" -ErrorAction SilentlyContinue).Property
+        foreach ($p in $props) {
+            $raw = (Get-ItemProperty "$rp\UserSettings\$Sid").$p
+            if ($raw.Length -eq 24) {
+                $hex = [BitConverter]::ToInt64($raw[7..0],0)
+                $timeUTC = [DateTime]::FromFileTimeUtc($hex)
+                $timeUser = $timeUTC.AddMinutes($UserBias)
+
+                [PSCustomObject]@{
+                    ExaminerTime = $timeUser
+                    Application  = (Split-Path $p -Leaf)
+                    SID          = $Sid
+                }
+            }
+        }
+    }
+}
+
+Show-LoadingBar "Step 2"
+
+$Bam | Out-GridView -Title "BAM Key Entries"
+
+# ===============================
+# STEP 3: Prefetch Viewer
+# ===============================
+Write-Host "`nPress Enter to continue to Step 3..." -ForegroundColor Yellow
+[Console]::ReadLine() | Out-Null
+Clear-Host
+Write-Host "[ Step 3 of 6 - Prefetch Viewer ]" -ForegroundColor Cyan
+Show-LoadingBar "Step 3"
+
+Get-ChildItem "$env:WINDIR\Prefetch" -Filter *.pf -ErrorAction SilentlyContinue |
+Select Name, Length, LastAccessTime |
+Out-GridView -Title "Prefetch Files"
+
+# ===============================
+# STEP 4: Process Explorer
+# ===============================
+Write-Host "`nPress Enter to continue to Step 4..." -ForegroundColor Yellow
+[Console]::ReadLine() | Out-Null
+Clear-Host
+Write-Host "[ Step 4 of 6 - Process Explorer ]" -ForegroundColor Cyan
+Show-LoadingBar "Step 4"
+
+$procDir = "$env:TEMP\ProcessExplorer"
+$procExe = "$procDir\procexp64.exe"
+$procZip = "$env:TEMP\procexp.zip"
+$procURL = "https://download.sysinternals.com/files/ProcessExplorer.zip"
+
+if (-not (Test-Path $procExe)) {
+    if (-not (Test-Path $procDir)) { New-Item -ItemType Directory -Path $procDir | Out-Null }
+    Invoke-WebRequest -Uri $procURL -OutFile $procZip -UseBasicParsing
+    Expand-Archive -Path $procZip -DestinationPath $procDir -Force
+}
+
+Start-Process $procExe -ArgumentList "/accepteula"
+
+# ===============================
+# STEP 5: Last Activity Viewer
+# ===============================
+Write-Host "`nPress Enter to continue to Step 5..." -ForegroundColor Yellow
+[Console]::ReadLine() | Out-Null
+Clear-Host
+Write-Host "[ Step 5 of 6 - Last Activity Viewer ]" -ForegroundColor Cyan
+Show-LoadingBar "Step 5"
+
+$lavDir = "$env:TEMP\LastActivity"
+$lavExe = "$lavDir\LastActivityView.exe"
+$lavZip = "$env:TEMP\LastActivityView.zip"
+$lavURL = "https://www.nirsoft.net/utils/lastactivityview.zip"
+
+if (-not (Test-Path $lavExe)) {
+    if (-not (Test-Path $lavDir)) { New-Item -ItemType Directory -Path $lavDir | Out-Null }
+    Invoke-WebRequest -Uri $lavURL -OutFile $lavZip -UseBasicParsing
+    Expand-Archive -Path $lavZip -DestinationPath $lavDir -Force
+}
+
+Start-Process $lavExe -WindowStyle Maximized
+
+# ===============================
+# STEP 6: USB / Defender Monitoring
+# ===============================
+Write-Host "`nPress Enter to continue to Step 6..." -ForegroundColor Yellow
+[Console]::ReadLine() | Out-Null
+Clear-Host
+Write-Host "[ Step 6 of 6 - USB / Defender Exclusions ]" -ForegroundColor Cyan
+Show-LoadingBar "Step 6"
+
+$logFile = "$env:ProgramData\security_events.log"
+if (-not (Test-Path $logFile)) { New-Item -Path $logFile -ItemType File | Out-Null }
+
+Register-WmiEvent -Class Win32_VolumeChangeEvent -SourceIdentifier USBChange
+
+function Get-Exclusions {
+    $prefs = Get-MpPreference
+    $list = @()
+    $list += $prefs.ExclusionPath
+    $list += $prefs.ExclusionProcess
+    $list += $prefs.ExclusionExtension
+    return $list
+}
+
+$previousExclusions = @(Get-Exclusions)
+
+while ($true) {
+    $usbEvent = Wait-Event -SourceIdentifier USBChange -Timeout 1
+    if ($usbEvent) {
+        $eventType = $usbEvent.SourceEventArgs.NewEvent.EventType
+        $drive = $usbEvent.SourceEventArgs.NewEvent.DriveName
+        $time = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+
+        if ($eventType -eq 2) {
+            Add-Content $logFile "[$time] USB inserted $drive"
+        } elseif ($eventType -eq 3) {
+            Add-Content $logFile "[$time] USB removed $drive"
+        }
+
+        Remove-Event -SourceIdentifier USBChange
+    }
+
+    $currentExclusions = @(Get-Exclusions)
+    $added = $currentExclusions | Where-Object { $_ -notin $previousExclusions }
+    $removed = $previousExclusions | Where-Object { $_ -notin $currentExclusions }
+
+    foreach ($a in $added) {
+        Add-Content $logFile "[$(Get-Date)] Exclusion added: $a"
+    }
+    foreach ($r in $removed) {
+        Add-Content $logFile "[$(Get-Date)] Exclusion removed: $r"
+    }
+
+    $previousExclusions = $currentExclusions
+}
